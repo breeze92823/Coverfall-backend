@@ -1,23 +1,23 @@
 import {
   COUNTDOWN_MS, EVENT_KINDS, EVENT_MAX_BYTES, EVENTS_PER_SEC, MAP_IDS, MAP_PICK_MS, MAX_HP, PARTY_CODE_CHARS, PARTY_CODE_LEN,
-  PARTY_INVITE_MS, PARTY_MAX, ROUND_END_MS, ROUND_MS, ROUNDS_TO_WIN, STATE_MAX_LEN, STATE_PER_SEC, TEAM_SIZES,
+  PARTY_INVITE_MS, PARTY_MAX, LOBBY_FILL_MS, ROUND_END_MS, ROUND_MS, ROUNDS_TO_WIN, STATE_MAX_LEN, STATE_PER_SEC, TEAM_SIZES,
 } from "./constants.js";
 
-// Matches between real players only (no bots). Players queue for one or more team sizes (Quick Play =
-// any size), alone or as a party
-// (friends who always end up on the same team); once 2 x teamSize real players wait for the same
-// size they are split into two teams, vote on the map, and fight. A party can also play a private
+// Matches between real players only (no bots). Players join one lobby (no mode to pick), alone or as a party
+// (friends who always end up on the same team); the server starts the biggest fair match the lobby
+// can make (a full 3v3 at once, else the biggest one after LOBBY_FILL_MS of filling), splits the
+// players into two teams, they vote on the map, and fight. A party can also play a private
 // match: its members pick a side and the leader starts it, no queue.
 // The client runs its own fighter (client-authoritative, like the save): this server relays each
 // fighter's state and gameplay events to the others in the match, and owns the match flow (rounds,
 // score, round timer, leavers), so every client agrees on who won.
 //
 // Server -> client messages (all private):
-//   queue        { teamSize, count, need, sizes }     waiting for real players (count 0 = left the queue);
-//                                                     teamSize = the searched size closest to filling
-//   queueCounts  { counts: { [size]: n } }            (to everyone in the room) players waiting per size
-//   queueHint    { teamSize, waiting, ready }         players wait in a size this group isn't searching;
-//                                                     ready = joining it starts a match now (teamSize 0 = no hint)
+//   queue        { count, size, startsIn, nextSize, nextNeed }  in the lobby (count 0 = left it): size = the
+//                                                     match it would start as now (0 = not enough players),
+//                                                     startsIn = ms left on the fill timer (0 = none),
+//                                                     nextNeed more players would make it nextSize v nextSize
+//   queueCounts  { count }                            (to everyone in the room) players in the lobby
 //   matchFound   { id, teamSize, you, pickMs, private, players: [{ id, name, team, slot, look, pfp }] }
 //   matchStart   { id, map }                           the vote is over
 //   round        { n, score }                          a round starts (countdown first)
@@ -42,9 +42,8 @@ type Match = {
   id: string; teamSize: number; members: Member[]; phase: Phase; score: [number, number]; round: number; map: string; timer: Timer | null;
   private: boolean; groups: Group[]; // the queue groups it was made of (to re-queue them if the vote falls apart)
 };
-// One queue entry: a solo player or a whole party (always on one team), waiting in the queue of
-// every team size in `sizes` (the same object sits in each). told / hint: the last ticket / hint sent.
-type Group = { ids: string[]; sizes: number[]; told: string; hint: string };
+// One lobby entry: a solo player or a whole party (always on one team). told: the last status sent.
+type Group = { ids: string[]; told: string };
 // side: each member's team (0 / 1) in a private match.
 type Party = { id: string; code: string; leader: string; members: string[]; side: Map<string, number> };
 
@@ -53,19 +52,11 @@ const MAP_SET = new Set<string>(MAP_IDS);
 // How many queue entries the team packer looks at (oldest first).
 const PACK_WINDOW = 40;
 
-// A queue request: one size, a list of sizes, or 0 / "any" = every size. Valid sizes, ascending.
-function parseSizes(raw: unknown): number[] {
-  const list = raw === 0 || raw === "any" ? [...TEAM_SIZES] : Array.isArray(raw) ? raw : [raw];
-  const ok = new Set<number>();
-  for (const v of list.slice(0, 8)) {
-    const n = Number(v);
-    if (TEAM_SIZES.includes(n as (typeof TEAM_SIZES)[number])) ok.add(n);
-  }
-  return [...ok].sort((a, b) => a - b);
-}
+const MAX_TEAM = TEAM_SIZES[TEAM_SIZES.length - 1];
 
 export class Matchmaker {
-  private queues = new Map<number, Group[]>(TEAM_SIZES.map((n): [number, Group[]] => [n, []]));
+  private lobby: Group[] = []; // oldest first
+  private fill: { at: number; timer: Timer } | null = null; // the lobby's fill timer (clock ms it ends)
   private matchOf = new Map<string, Match>();
   private rate = new Map<string, { t: number; s: number; e: number }>();
   private nextId = 1;
@@ -73,7 +64,7 @@ export class Matchmaker {
   private partyOf = new Map<string, Party>(); // by member
   private invites = new Map<string, Map<string, number>>(); // invitee -> party id -> expiry (clock ms)
   private nextParty = 1;
-  private countsKey = ""; // the last per-size counts broadcast
+  private lastCount = 0; // the last lobby count broadcast
 
   constructor(
     private send: Send,
@@ -81,151 +72,109 @@ export class Matchmaker {
     private profile: (sessionId: string) => Profile | null,
     private rand: () => number = Math.random,
     private now: () => number = Date.now,
-    // To every player in the room (the per-size queue counts on the mode buttons).
+    // To every player in the room (how many players are in the lobby, for the hub).
     private broadcast: (type: string, msg: unknown) => void = () => {},
+    // How long the lobby fills once a match is possible.
+    private fillMs: number = LOBBY_FILL_MS,
   ) {}
 
-  // --- Queue --------------------------------------------------------------------------------------
-  // A player (or their whole party, started by its leader) queues for one or more team sizes at
-  // once: `teamSize` is a size, a list of sizes, or 0 / "any" (Quick Play: every size that fits).
-  // The group waits in each of those queues and the first one that fills wins. The party must fit
-  // one team.
-  queue(id: string, teamSize: unknown) {
+  // --- Lobby -------------------------------------------------------------------------------------
+  // One public lobby, no mode to pick: a player (or their whole party, started by its leader)
+  // joins it and the server starts the biggest fair match it can. A full 3v3 starts at once;
+  // otherwise, once any match is possible, the lobby fills for `fillMs` and then starts the biggest
+  // one (3v3 > 2v2 > 1v1), again and again while players are left over. The timer never restarts
+  // while a match stays possible, so a newcomer never makes the others wait longer.
+  // (`teamSize` from older clients is ignored.)
+  queue(id: string, _teamSize?: unknown) {
     if (this.matchOf.has(id)) return;
     const party = this.partyOf.get(id);
-    const size = party ? party.members.length : 1;
-    const asked = parseSizes(teamSize);
-    if (!asked.length) return;
-    const sizes = asked.filter((n) => n >= size);
     let ids = [id];
     if (party) {
       if (party.leader !== id) return this.error(id, "Only the party leader can start matchmaking");
-      if (!sizes.length) return this.error(id, `Your party has ${size} players: pick ${size}v${size} or bigger, or play a private match`);
+      if (party.members.length > MAX_TEAM) return this.error(id, `A party of ${party.members.length} can only play a private match`);
       if (party.members.some((m) => this.matchOf.has(m))) return this.error(id, "A party member is still in a match");
       ids = [...party.members];
     }
-    if (!sizes.length) return;
     for (const m of ids) this.unqueue(m, false);
-    const g: Group = { ids, sizes, told: "", hint: "" };
-    for (const n of sizes) this.queues.get(n)!.push(g);
-    this.formAll();
+    this.lobby.push({ ids, told: "" });
+    this.update();
   }
 
-  // Adds one more team size to this player's current search (the "also search 2v2" hint button).
-  // Only the leader of a party may.
-  queueAdd(id: string, teamSize: unknown) {
-    const n = Number(teamSize);
-    const g = this.groupOf(id);
-    if (!g || !TEAM_SIZES.includes(n as (typeof TEAM_SIZES)[number]) || g.sizes.includes(n) || n < g.ids.length) return;
-    const party = this.partyOf.get(id);
-    if (party && party.leader !== id) return this.error(id, "Only the party leader can change the mode");
-    g.sizes = [...g.sizes, n].sort((a, b) => a - b);
-    this.queues.get(n)!.push(g);
-    this.formAll();
-  }
-
-  // Takes this player's whole group (their party) out of the queue.
+  // Takes this player's whole group (their party) out of the lobby.
   unqueue(id: string, tell = true) {
-    const g = this.groupOf(id);
-    if (!g) return;
-    this.dropGroup(g);
-    if (tell) for (const m of g.ids) this.send(m, "queue", { teamSize: g.sizes[0], count: 0, need: g.sizes[0] * 2, sizes: [] });
-    this.refresh();
+    const i = this.lobby.findIndex((g) => g.ids.includes(id));
+    if (i < 0) return;
+    const [g] = this.lobby.splice(i, 1);
+    if (tell) for (const m of g.ids) this.send(m, "queue", { count: 0, size: 0, startsIn: 0, nextSize: 0, nextNeed: 0 });
+    this.update();
   }
 
-  // The smallest team size this player is waiting for (0 = not queued).
-  queued(id: string): number {
-    return this.groupOf(id)?.sizes[0] ?? 0;
+  // Whether this player waits in the lobby.
+  queued(id: string): boolean {
+    return this.lobby.some((g) => g.ids.includes(id));
   }
 
   inMatch(id: string): boolean {
     return this.matchOf.has(id);
   }
 
-  // Players waiting per team size (a Quick Play player counts in every size they wait for).
-  counts(): Record<number, number> {
-    const out: Record<number, number> = {};
-    for (const [n, q] of this.queues) out[n] = q.reduce((s, g) => s + g.ids.length, 0);
-    return out;
-  }
-
-  // Sends the per-size counts to one player (a player who just joined the room).
+  // Players in the lobby, to one player (a player who just joined the room).
   tellCountsTo(id: string) {
-    this.send(id, "queueCounts", { counts: this.counts() });
+    this.send(id, "queueCounts", { count: this.lobbyCount() });
   }
 
-  private groupOf(id: string): Group | undefined {
-    for (const q of this.queues.values()) {
-      const g = q.find((x) => x.ids.includes(id));
-      if (g) return g;
+  private lobbyCount(): number {
+    return this.lobby.reduce((s, g) => s + g.ids.length, 0);
+  }
+
+  // The biggest match the lobby could start right now (0 = none).
+  private best(): number {
+    for (const n of [...TEAM_SIZES].reverse()) if (this.pack(this.lobby, n)) return n;
+    return 0;
+  }
+
+  // After any lobby change: start a full 3v3, run the fill timer, tell everyone.
+  private update() {
+    while (this.pack(this.lobby, MAX_TEAM)) this.formSize(MAX_TEAM);
+    const size = this.best();
+    if (!size && this.fill) {
+      this.fill.timer.clear();
+      this.fill = null;
+    } else if (size && !this.fill) {
+      const at = this.now() + this.fillMs;
+      this.fill = { at, timer: this.clock.setTimeout(() => this.fillUp(), this.fillMs) };
     }
-    return undefined;
+    this.tell();
   }
 
-  private groups(): Group[] {
-    const set = new Set<Group>();
-    for (const q of this.queues.values()) for (const g of q) set.add(g);
-    return [...set];
+  // The fill time is up: start the biggest matches the lobby can make.
+  private fillUp() {
+    this.fill = null;
+    for (let n = this.best(); n; n = this.best()) this.formSize(n);
+    this.update();
   }
 
-  private dropGroup(g: Group) {
-    for (const n of g.sizes) {
-      const q = this.queues.get(n)!;
-      const i = q.indexOf(g);
-      if (i >= 0) q.splice(i, 1);
+  // Each waiting group: { count, size, startsIn, nextSize, nextNeed }. size = the match it would
+  // start as now (0 = not enough players yet), startsIn = ms left on the fill timer, nextNeed =
+  // more players that would make it nextSize v nextSize (0 = already the biggest).
+  private tell() {
+    const count = this.lobbyCount();
+    if (count !== this.lastCount) {
+      this.lastCount = count;
+      this.broadcast("queueCounts", { count });
     }
-  }
-
-  // After any queue change: each group's ticket, everyone's per-size counts, and the hints.
-  private refresh() {
-    const groups = this.groups();
-    for (const g of groups) this.tellGroup(g);
-    const counts = this.counts();
-    const key = JSON.stringify(counts);
-    if (key !== this.countsKey) {
-      this.countsKey = key;
-      this.broadcast("queueCounts", { counts });
+    const size = this.best();
+    const biggest = this.lobby.reduce((m, g) => Math.max(m, g.ids.length), 1);
+    const nextSize = size >= MAX_TEAM ? 0 : Math.max(size + 1, biggest);
+    const nextNeed = nextSize ? Math.max(1, nextSize * 2 - count) : 0;
+    const at = this.fill?.at ?? 0;
+    for (const g of this.lobby) {
+      const key = `${count}|${size}|${at}|${nextSize}|${nextNeed}`;
+      if (key === g.told) continue;
+      g.told = key;
+      const msg = { count, size, startsIn: at ? Math.max(0, at - this.now()) : 0, nextSize, nextNeed };
+      for (const id of g.ids) this.send(id, "queue", msg);
     }
-    for (const g of groups) this.hint(g);
-  }
-
-  // The group's ticket shows the size closest to filling (ties: the smaller one).
-  private tellGroup(g: Group) {
-    let best = g.sizes[0];
-    let bestLeft = Infinity;
-    for (const n of g.sizes) {
-      const count = this.queues.get(n)!.reduce((s, x) => s + x.ids.length, 0);
-      if (n * 2 - count < bestLeft) {
-        best = n;
-        bestLeft = n * 2 - count;
-      }
-    }
-    const count = this.queues.get(best)!.reduce((s, x) => s + x.ids.length, 0);
-    const msg = { teamSize: best, count, need: best * 2, sizes: [...g.sizes] };
-    const key = JSON.stringify(msg);
-    if (key === g.told) return;
-    g.told = key;
-    for (const id of g.ids) this.send(id, "queue", msg);
-  }
-
-  // Low player count: players can wait in different modes and never meet. Point each group at a
-  // size it is not searching where other players already wait: `ready` = joining it starts a match
-  // right now. { teamSize: 0 } clears the hint.
-  private hint(g: Group) {
-    let best: { teamSize: number; waiting: number; ready: boolean } | null = null;
-    for (const n of TEAM_SIZES) {
-      if (g.sizes.includes(n) || n < g.ids.length) continue;
-      const q = this.queues.get(n)!;
-      const waiting = q.reduce((s, x) => s + x.ids.length, 0);
-      if (!waiting) continue;
-      const ready = !!this.pack([...q, g], n);
-      if (!best || (ready && !best.ready) || (ready === best.ready && waiting > best.waiting)) best = { teamSize: n, waiting, ready };
-    }
-    const msg = best ?? { teamSize: 0, waiting: 0, ready: false };
-    const key = JSON.stringify(msg);
-    if (key === g.hint) return;
-    g.hint = key;
-    for (const id of g.ids) this.send(id, "queueHint", msg);
   }
 
   // Packs whole groups (oldest first) into two teams of exactly n; a group never splits.
@@ -257,21 +206,12 @@ export class Matchmaker {
     return go(0, 0, 0) ? [a, b] : null;
   }
 
-  // Starts every match that can start (bigger modes first), then tells everyone what changed.
-  private formAll() {
-    for (let again = true; again; ) {
-      again = false;
-      for (const n of [...TEAM_SIZES].reverse()) if (this.tryForm(n)) again = true;
-    }
-    this.refresh();
-  }
-
-  // One match of size n, if the queue can fill it.
-  private tryForm(n: number): boolean {
-    const q = this.queues.get(n)!;
+  // One n v n match out of the lobby (the caller checked that it packs).
+  private formSize(n: number) {
+    const q = this.lobby;
     const picked = this.pack(q, n);
-    if (!picked) return false;
-    // Shuffle the solo players between the two sides so queue order doesn't fix the teams;
+    if (!picked) return;
+    // Shuffle the solo players between the two sides so lobby order doesn't fix the teams;
     // parties stay whole. Then a coin flip for which side is blue.
     let [ta, tb] = picked.map((idx) => idx.map((i) => q[i]));
     const solos = [...ta, ...tb].filter((g) => g.ids.length === 1);
@@ -283,10 +223,9 @@ export class Matchmaker {
     ta = ta.map((g) => (g.ids.length === 1 ? solos[si++] : g));
     tb = tb.map((g) => (g.ids.length === 1 ? solos[si++] : g));
     if (this.rand() < 0.5) [ta, tb] = [tb, ta];
-    const used = [...ta, ...tb];
-    for (const g of used) this.dropGroup(g); // out of every queue it waited in
-    this.form(n, [ta.flatMap((g) => g.ids), tb.flatMap((g) => g.ids)], false, used);
-    return true;
+    const used = new Set([...ta, ...tb]);
+    this.lobby = q.filter((g) => !used.has(g));
+    this.form(n, [ta.flatMap((g) => g.ids), tb.flatMap((g) => g.ids)], false, [...used]);
   }
 
   // teams: the member ids of team 0 and team 1.
@@ -567,12 +506,10 @@ export class Matchmaker {
         this.send(x, "matchCancelled", { private: m.private });
       }
       if (m.private) return;
-      // Each group goes back to the front of every queue it was waiting in.
-      const back = m.groups
-        .map((g): Group => ({ ids: g.ids.filter((x) => rest.includes(x)), sizes: [...g.sizes], told: "", hint: "" }))
-        .filter((g) => g.ids.length);
-      for (const g of [...back].reverse()) for (const n of g.sizes) this.queues.get(n)!.unshift(g);
-      this.formAll();
+      // Back to the front of the lobby, still grouped with their party.
+      const back = m.groups.map((g): Group => ({ ids: g.ids.filter((x) => rest.includes(x)), told: "" })).filter((g) => g.ids.length);
+      this.lobby.unshift(...back);
+      this.update();
       return;
     }
     if (m.phase === "over") return;

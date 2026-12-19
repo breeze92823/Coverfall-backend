@@ -1,6 +1,6 @@
 import { Room, Client, CloseCode } from "colyseus";
 import { WorldState, PlayerState } from "./schema/WorldState.js";
-import { COUNTER_FIELDS, GUEST_ID_PREFIX, LEADERBOARD_EVERY_MS, NAME_MAX, PFP_MAX_LEN, RECONNECT_SECONDS, ROOM_MAX_CLIENTS } from "../constants.js";
+import { COUNTER_FIELDS, GUEST_ID_PREFIX, LOBBY_FILL_MS, LEADERBOARD_EVERY_MS, NAME_MAX, PFP_MAX_LEN, RECONNECT_SECONDS, ROOM_MAX_CLIENTS } from "../constants.js";
 import { getPlayers, type PlayerDoc } from "../db.js";
 import { sanitizeLook, sanitizeProgress } from "../sanitize.js";
 import { ranksOf, topBoards } from "../leaderboard.js";
@@ -53,14 +53,15 @@ export class WorldRoom extends Room<{ state: WorldState }> {
     Math.random,
     Date.now,
     (type, msg) => this.broadcast(type, msg),
+    // Tests shorten the lobby's fill time (LOBBY_FILL_MS) with this env var.
+    Number(process.env.COVERFALL_LOBBY_FILL_MS) || LOBBY_FILL_MS,
   );
 
   messages = {
-    // Matchmaking (matchmaking.ts): `queue` { teamSize: n | n[] | 0 = any } waits for real players,
-    // `queueAdd` { teamSize } also searches one more size, `unqueue` stops,
+    // Matchmaking (matchmaking.ts): `queue` joins the lobby (the server picks the match size),
+    // `unqueue` leaves it,
     // `vote` { map } in the Select Map vote, `leaveMatch` quits the current match.
     queue: (client: Client, msg: { teamSize?: unknown }) => this.mm.queue(client.sessionId, msg?.teamSize),
-    queueAdd: (client: Client, msg: { teamSize?: unknown }) => this.mm.queueAdd(client.sessionId, msg?.teamSize),
     unqueue: (client: Client) => this.mm.unqueue(client.sessionId),
     vote: (client: Client, msg: { map?: unknown }) => this.mm.vote(client.sessionId, msg?.map),
     leaveMatch: (client: Client) => this.mm.leave(client.sessionId),
@@ -163,7 +164,7 @@ export class WorldRoom extends Room<{ state: WorldState }> {
     p.look = sanitizeLook(options?.look);
     this.state.players.set(client.sessionId, p);
     this.setUserId(client, p, typeof options?.userId === "string" ? options.userId : "");
-    this.mm.tellCountsTo(client.sessionId); // the mode buttons show who is waiting where
+    this.mm.tellCountsTo(client.sessionId); // the hub shows how many players are in the lobby
   }
 
   // A deliberate `room.leave()` closes with CONSENTED -- drop the player at once. Anything

@@ -2,7 +2,7 @@ import assert from "assert";
 import type { ColyseusTestServer } from "@colyseus/testing";
 
 import type appConfig from "../src/app.config.js";
-import { MAP_PICK_MS, ROUND_END_MS, ROUNDS_TO_WIN } from "../src/constants.js";
+import { LOBBY_FILL_MS, MAP_PICK_MS, ROUND_END_MS, ROUNDS_TO_WIN } from "../src/constants.js";
 import { Matchmaker } from "../src/matchmaking.js";
 import { WorldState } from "../src/rooms/schema/WorldState.js";
 import { sleep } from "./fakePlayers.js";
@@ -50,29 +50,92 @@ function harness() {
 }
 
 describe("matchmaking (real players, no bots)", () => {
-  it("waits for enough real players, then splits them into two teams", () => {
-    const { mm, last } = harness();
-    mm.queue("a", 2);
-    mm.queue("b", 2);
-    mm.queue("c", 2);
-    assert.deepStrictEqual(last("a", "queue"), { teamSize: 2, count: 3, need: 4, sizes: [2] });
-    assert.strictEqual(last("a", "matchFound"), undefined, "3 of 4: still waiting, nobody is filled in");
-    mm.queue("x", 1); // another size does not count
-    assert.strictEqual(last("x", "matchFound"), undefined);
-    mm.queue("d", 2);
+  // Two players in the lobby, then the fill time: a 1v1.
+  const duel = (h: ReturnType<typeof harness>, a = "a", b = "b") => {
+    h.mm.queue(a);
+    h.mm.queue(b);
+    h.advance(LOBBY_FILL_MS);
+  };
+
+  it("one lobby: fills for a while, then starts the biggest match it can", () => {
+    const { mm, advance, last } = harness();
+    mm.queue("a");
+    assert.deepStrictEqual(last("a", "queue"), { count: 1, size: 0, startsIn: 0, nextSize: 1, nextNeed: 1 });
+    mm.queue("b", 1); // an old client's teamSize is ignored
+    assert.deepStrictEqual(last("a", "queue"), { count: 2, size: 1, startsIn: LOBBY_FILL_MS, nextSize: 2, nextNeed: 2 });
+    assert.strictEqual(last("a", "matchFound"), undefined, "a 1v1 is possible, but the lobby fills first");
+    advance(10_000);
+    mm.queue("c");
+    assert.deepStrictEqual(last("c", "queue"), { count: 3, size: 1, startsIn: LOBBY_FILL_MS - 10_000, nextSize: 2, nextNeed: 1 }, "a newcomer doesn't restart the timer");
+    mm.queue("d");
+    assert.strictEqual(last("a", "queue").size, 2);
+    advance(LOBBY_FILL_MS - 10_000);
     const found = last("a", "matchFound");
-    assert.ok(found, "the 4th real player starts the match");
-    assert.strictEqual(found.players.length, 4);
+    assert.ok(found, "the fill time is up");
+    assert.strictEqual(found.teamSize, 2, "4 players: a 2v2, not a 1v1");
     assert.deepStrictEqual(found.players.map((p: any) => p.team).sort(), [0, 0, 1, 1]);
     assert.ok(found.players.every((p: any) => ["a", "b", "c", "d"].includes(p.id) && p.name === `name-${p.id}`));
     assert.strictEqual(last("d", "matchFound").you, "d");
-    assert.ok(mm.inMatch("a") && mm.queued("a") === 0);
+    assert.ok(mm.inMatch("a") && !mm.queued("a"));
+  });
+
+  it("a full 3v3 starts at once; left-over players get the next match", () => {
+    const { mm, advance, last } = harness();
+    for (const id of ["a", "b", "c", "d", "e", "f", "g"]) mm.queue(id);
+    const found = last("a", "matchFound");
+    assert.ok(found && found.teamSize === 3, "6 players: a 3v3 right away");
+    assert.ok(mm.queued("g") && !mm.inMatch("g"), "the 7th waits");
+    assert.deepStrictEqual(last("g", "queue"), { count: 1, size: 0, startsIn: 0, nextSize: 1, nextNeed: 1 });
+    mm.queue("h");
+    mm.queue("i");
+    mm.queue("j");
+    mm.queue("k");
+    advance(LOBBY_FILL_MS);
+    assert.strictEqual(last("g", "matchFound")?.teamSize, 2, "5 players at the end: a 2v2");
+    assert.ok(mm.queued("k") || mm.queued("g") || mm.queued("h") || mm.queued("i") || mm.queued("j"), "one is left over");
+  });
+
+  it("an odd player out still gets a 1v1 at the end of the fill", () => {
+    const { mm, advance, last } = harness();
+    mm.queue("a");
+    mm.queue("b");
+    mm.queue("c");
+    advance(LOBBY_FILL_MS);
+    assert.strictEqual(last("a", "matchFound")?.teamSize, 1, "the oldest two play");
+    assert.strictEqual(last("b", "matchFound")?.teamSize, 1);
+    assert.ok(mm.queued("c"));
+    assert.deepStrictEqual(last("c", "queue"), { count: 1, size: 0, startsIn: 0, nextSize: 1, nextNeed: 1 }, "the timer stopped: nobody to play");
+  });
+
+  it("the timer stops when a match is no longer possible", () => {
+    const { mm, advance, last } = harness();
+    mm.queue("a");
+    mm.queue("b");
+    mm.unqueue("b");
+    assert.deepStrictEqual(last("b", "queue").count, 0);
+    assert.strictEqual(last("a", "queue").startsIn, 0);
+    advance(LOBBY_FILL_MS);
+    assert.strictEqual(last("a", "matchFound"), undefined);
+    mm.queue("c");
+    assert.strictEqual(last("a", "queue").startsIn, LOBBY_FILL_MS, "a fresh timer");
+  });
+
+  it("tells everyone in the room how many players are in the lobby", () => {
+    const h = harness();
+    h.mm.queue("a");
+    assert.deepStrictEqual(h.bcast("queueCounts").at(-1), { count: 1 });
+    h.mm.queue("b");
+    assert.deepStrictEqual(h.bcast("queueCounts").at(-1), { count: 2 });
+    h.mm.unqueue("a");
+    assert.deepStrictEqual(h.bcast("queueCounts").at(-1), { count: 1 });
+    h.mm.tellCountsTo("z");
+    assert.deepStrictEqual(h.last("z", "queueCounts"), { count: 1 });
   });
 
   it("runs the vote, rounds and the match end", () => {
-    const { mm, advance, last, all } = harness();
-    mm.queue("a", 1);
-    mm.queue("b", 1);
+    const h = harness();
+    const { mm, advance, last, all } = h;
+    duel(h);
     const { players } = last("a", "matchFound");
     const blue = players.find((p: any) => p.team === 0).id;
     const orange = players.find((p: any) => p.team === 1).id;
@@ -93,17 +156,16 @@ describe("matchmaking (real players, no bots)", () => {
   });
 
   it("picks a random map when nobody votes in time", () => {
-    const { mm, advance, last } = harness();
-    mm.queue("a", 1);
-    mm.queue("b", 1);
-    advance(MAP_PICK_MS);
-    assert.ok(last("a", "matchStart").map, "a map is chosen after the vote timer");
+    const h = harness();
+    duel(h);
+    h.advance(MAP_PICK_MS);
+    assert.ok(h.last("a", "matchStart").map, "a map is chosen after the vote timer");
   });
 
   it("relays state to the others and hits only to their target", () => {
-    const { mm, last, all } = harness();
-    mm.queue("a", 1);
-    mm.queue("b", 1);
+    const h = harness();
+    const { mm, last, all } = h;
+    duel(h);
     mm.vote("a", "yard");
     mm.vote("b", "yard");
     mm.state("a", [1, 2, 3, 0, 0, 0, 0, 80]);
@@ -119,14 +181,15 @@ describe("matchmaking (real players, no bots)", () => {
     assert.strictEqual(all("b", "e").length, 1, "unknown or oversized events are dropped");
   });
 
-  it("someone leaving the vote puts the others back in the queue; leaving mid-match forfeits", () => {
-    const { mm, last } = harness();
-    mm.queue("a", 1);
-    mm.queue("b", 1);
+  it("someone leaving the vote puts the others back in the lobby; leaving mid-match forfeits", () => {
+    const h = harness();
+    const { mm, last } = h;
+    duel(h);
     mm.leave("a");
     assert.ok(last("b", "matchCancelled"));
-    assert.strictEqual(mm.queued("b"), 1, "back in the queue");
-    mm.queue("c", 1);
+    assert.ok(mm.queued("b"), "back in the lobby");
+    mm.queue("c");
+    h.advance(LOBBY_FILL_MS);
     assert.ok(last("c", "matchFound"));
     mm.vote("b", "yard");
     mm.vote("c", "yard");
@@ -134,87 +197,6 @@ describe("matchmaking (real players, no bots)", () => {
     const end = last("b", "matchEnd");
     assert.strictEqual(end.forfeit, true);
     assert.strictEqual(end.winner, last("b", "matchFound").players.find((p: any) => p.id === "b").team);
-  });
-});
-
-describe("few players online: Quick Play, several modes, counts and hints", () => {
-  it("Quick Play (any size) matches the first players who can play together", () => {
-    const { mm, last } = harness();
-    mm.queue("a", 0);
-    assert.deepStrictEqual(last("a", "queue").sizes, [1, 2, 3]);
-    mm.queue("b", 2); // only 2v2: a joins b's 2v2 queue, no match yet
-    assert.strictEqual(last("a", "matchFound"), undefined);
-    mm.queue("c", "any");
-    const found = last("c", "matchFound");
-    assert.ok(found, "two Quick Play players start a 1v1");
-    assert.strictEqual(found.teamSize, 1);
-    assert.deepStrictEqual(found.players.map((p: any) => p.id).sort(), ["a", "c"]);
-    assert.ok(!mm.inMatch("b") && mm.queued("b") === 2, "the 2v2-only player keeps waiting");
-    assert.strictEqual(mm.queued("a"), 0, "out of every queue it waited in");
-  });
-
-  it("several modes at once: the first one that fills wins, bigger modes first", () => {
-    const { mm, last } = harness();
-    mm.queue("a", [1, 2]);
-    mm.queue("b", [2, 1]);
-    // a and b could already play 1v1: they do, they do not sit waiting for a 2v2.
-    assert.strictEqual(last("a", "matchFound").teamSize, 1);
-    mm.queue("c", [1, 2]);
-    mm.queue("d", 2);
-    mm.queue("e", 2);
-    mm.queue("f", [2, 3]);
-    // c, d, e, f: the 2v2 fills before any 1v1 pair is taken out of it.
-    assert.strictEqual(last("c", "matchFound").teamSize, 2);
-    assert.ok(["d", "e", "f"].every((x) => last(x, "matchFound")?.teamSize === 2));
-  });
-
-  it("tells everyone how many players wait in each mode", () => {
-    const h = harness();
-    h.mm.queue("a", 2);
-    assert.deepStrictEqual(h.bcast("queueCounts").at(-1), { counts: { 1: 0, 2: 1, 3: 0 } });
-    h.mm.queue("b", "any");
-    assert.deepStrictEqual(h.bcast("queueCounts").at(-1), { counts: { 1: 1, 2: 2, 3: 1 } });
-    h.mm.unqueue("a");
-    assert.deepStrictEqual(h.bcast("queueCounts").at(-1), { counts: { 1: 1, 2: 1, 3: 1 } });
-    h.mm.tellCountsTo("z");
-    assert.deepStrictEqual(h.last("z", "queueCounts"), { counts: { 1: 1, 2: 1, 3: 1 } });
-  });
-
-  it("hints at the mode where others wait, and joining it from the hint starts the match", () => {
-    const { mm, last } = harness();
-    mm.queue("a", 1);
-    mm.queue("b", 2);
-    // b alone in 2v2, a alone in 1v1: they would never meet.
-    assert.deepStrictEqual(last("a", "queueHint"), { teamSize: 2, waiting: 1, ready: false });
-    assert.deepStrictEqual(last("b", "queueHint"), { teamSize: 1, waiting: 1, ready: true }, "joining 1v1 starts a match now");
-    mm.queueAdd("b", 1);
-    const found = last("a", "matchFound");
-    assert.ok(found && found.teamSize === 1);
-    assert.deepStrictEqual(found.players.map((p: any) => p.id).sort(), ["a", "b"]);
-  });
-
-  it("clears the hint when nobody waits elsewhere; a party only gets modes that fit it", () => {
-    const h = harness();
-    h.mm.invite("a", "b");
-    h.mm.accept("b", h.last("b", "partyInvite").party);
-    h.mm.queue("x", 1);
-    h.mm.queue("a", 2);
-    assert.deepStrictEqual(h.last("a", "queueHint"), { teamSize: 0, waiting: 0, ready: false }, "a duo can't play 1v1");
-    h.mm.queueAdd("a", 1);
-    assert.deepStrictEqual(h.last("a", "queue").sizes, [2], "a party of 2 can't add 1v1");
-    h.mm.queue("y", 3);
-    assert.deepStrictEqual(h.last("b", "queueHint"), { teamSize: 3, waiting: 1, ready: false }, "the whole party sees it");
-    h.mm.unqueue("y");
-    assert.deepStrictEqual(h.last("a", "queueHint").teamSize, 0);
-  });
-
-  it("a vote that falls apart puts the rest back in every mode they searched", () => {
-    const { mm, last } = harness();
-    mm.queue("a", [1, 2]);
-    mm.queue("b", 1);
-    mm.leave("b");
-    assert.ok(last("a", "matchCancelled"));
-    assert.deepStrictEqual(last("a", "queue").sizes, [1, 2]);
   });
 });
 
@@ -246,12 +228,13 @@ describe("parties and private matches", () => {
     for (let i = 0; i < 5; i++) {
       const h = harness();
       party(h, "a", "b");
-      h.mm.queue("b", 2);
+      h.mm.queue("b");
       assert.ok(h.last("b", "partyError"), "only the leader queues");
-      h.mm.queue("a", 2);
-      assert.deepStrictEqual(h.last("b", "queue"), { teamSize: 2, count: 2, need: 4, sizes: [2] });
-      h.mm.queue("x", 2);
-      h.mm.queue("y", 2);
+      h.mm.queue("a");
+      assert.deepStrictEqual(h.last("b", "queue"), { count: 2, size: 0, startsIn: 0, nextSize: 2, nextNeed: 2 }, "a duo can't play 1v1");
+      h.mm.queue("x");
+      h.mm.queue("y");
+      h.advance(LOBBY_FILL_MS);
       const found = h.last("a", "matchFound");
       assert.ok(found);
       assert.strictEqual(found.private, false);
@@ -264,31 +247,31 @@ describe("parties and private matches", () => {
     const h = harness();
     party(h, "a", "b");
     party(h, "c", "d");
-    h.mm.queue("s1", 3);
-    h.mm.queue("s2", 3);
-    h.mm.queue("a", 3);
-    h.mm.queue("c", 3);
+    h.mm.queue("s1");
+    h.mm.queue("s2");
+    h.mm.queue("a");
+    h.mm.queue("c");
     const found = h.last("a", "matchFound");
-    assert.ok(found, "1 + 1 + 2 + 2 fills a 3v3 as 2+1 vs 2+1");
+    assert.ok(found && found.teamSize === 3, "1 + 1 + 2 + 2 fills a 3v3 as 2+1 vs 2+1, at once");
     assert.strictEqual(teamOf(found, "a"), teamOf(found, "b"));
     assert.strictEqual(teamOf(found, "c"), teamOf(found, "d"));
     assert.notStrictEqual(teamOf(found, "a"), teamOf(found, "c"));
   });
 
-  it("refuses a party bigger than the team size", () => {
+  it("refuses a party bigger than a team", () => {
     const h = harness();
-    party(h, "a", "b", "c");
-    h.mm.queue("a", 2);
+    party(h, "a", "b", "c", "d");
+    h.mm.queue("a");
     assert.ok(h.last("a", "partyError"));
-    assert.strictEqual(h.mm.queued("a"), 0);
+    assert.ok(!h.mm.queued("a"));
   });
 
   it("a member leaving takes the party out of the queue", () => {
     const h = harness();
     party(h, "a", "b");
-    h.mm.queue("a", 2);
+    h.mm.queue("a");
     h.mm.leaveParty("b");
-    assert.strictEqual(h.mm.queued("a"), 0);
+    assert.ok(!h.mm.queued("a"));
     assert.strictEqual(h.last("a", "queue").count, 0);
     assert.strictEqual(h.last("a", "party").id, "", "a party of one is disbanded");
   });
@@ -318,7 +301,7 @@ describe("parties and private matches", () => {
     h.mm.leave("b");
     h.mm.leave("d");
     assert.deepStrictEqual(h.last("a", "matchCancelled"), { private: true });
-    assert.strictEqual(h.mm.queued("a"), 0);
+    assert.ok(!h.mm.queued("a"));
     assert.strictEqual(h.last("a", "party").members.length, 4, "leaving a match keeps the party");
   });
 
@@ -347,11 +330,13 @@ describe("matchmaking through the room", () => {
         c.onMessage(t, (m) => (got[`${n}:${t}`] ??= []).push(m));
       }
     }
-    a.send("queue", { teamSize: 1 });
+    a.send("queue", {});
     await sleep(50);
-    assert.deepStrictEqual(got["a:queue"].at(-1), { teamSize: 1, count: 1, need: 2, sizes: [1] });
-    b.send("queue", { teamSize: 1 });
+    assert.deepStrictEqual(got["a:queue"].at(-1), { count: 1, size: 0, startsIn: 0, nextSize: 1, nextNeed: 1 });
+    b.send("queue", {});
     await sleep(50);
+    assert.strictEqual(got["a:queue"].at(-1).size, 1, "a 1v1 once the lobby has filled");
+    await sleep(400);
     const found = got["a:matchFound"]?.[0];
     assert.ok(found, "both real players are matched");
     assert.deepStrictEqual(found.players.map((p: any) => p.name).sort(), ["Ann", "Bo"]);
