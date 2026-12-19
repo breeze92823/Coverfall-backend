@@ -1,5 +1,5 @@
 // Keep in step with the client's src/config.js by hand.
-export const ROOM_MAX_CLIENTS = 50;
+export const ROOM_MAX_CLIENTS = 30;
 
 // Longest accepted strings.
 export const NAME_MAX = 64;
