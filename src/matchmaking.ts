@@ -1,5 +1,5 @@
 import {
-  COUNTDOWN_MS, EVENT_KINDS, EVENT_MAX_BYTES, EVENTS_PER_SEC, MAP_IDS, MAP_PICK_MS, MAX_HP, PARTY_CODE_CHARS, PARTY_CODE_LEN,
+  COUNTDOWN_MS, EVENT_KINDS, LIVES_PER_ROUND, RESPAWN_MIN_MS, EVENT_MAX_BYTES, EVENTS_PER_SEC, MAP_IDS, MAP_PICK_MS, MAX_HP, PARTY_CODE_CHARS, PARTY_CODE_LEN,
   PARTY_INVITE_MS, PARTY_MAX, LOBBY_FILL_MS, ROUND_END_MS, ROUND_MS, ROUNDS_TO_WIN, STATE_MAX_LEN, STATE_PER_SEC, TEAM_SIZES,
 } from "./constants.js";
 
@@ -36,7 +36,7 @@ export type Timer = { clear(): void };
 export type Clock = { setTimeout(fn: () => void, ms: number): Timer };
 export type Profile = { name: string; look: string; pfp?: string };
 
-type Member = { id: string; name: string; look: string; pfp: string; team: number; slot: number; vote: string | null; alive: boolean; hp: number; left: boolean };
+type Member = { id: string; name: string; look: string; pfp: string; team: number; slot: number; vote: string | null; alive: boolean; hp: number; left: boolean; lives: number; diedAt: number };
 type Phase = "vote" | "round" | "roundEnd" | "over";
 type Match = {
   id: string; teamSize: number; members: Member[]; phase: Phase; score: [number, number]; round: number; map: string; timer: Timer | null;
@@ -234,7 +234,7 @@ export class Matchmaker {
     const members: Member[] = teams.flatMap((ids, team) =>
       ids.map((id, slot) => {
         const p = this.profile(id);
-        return { id, name: p?.name || "Player", look: p?.look || "", pfp: p?.pfp || "", team, slot, vote: null as string | null, alive: true, hp: MAX_HP, left: false };
+        return { id, name: p?.name || "Player", look: p?.look || "", pfp: p?.pfp || "", team, slot, vote: null as string | null, alive: true, hp: MAX_HP, left: false, lives: LIVES_PER_ROUND, diedAt: 0 };
       }),
     );
     const m: Match = { id: `m${this.nextId++}`, teamSize, members, phase: "vote", score: [0, 0], round: 0, map: "", timer: null, private: priv, groups };
@@ -425,30 +425,35 @@ export class Matchmaker {
     for (const x of m.members) {
       x.alive = !x.left;
       x.hp = MAX_HP;
+      x.lives = x.left ? 0 : LIVES_PER_ROUND;
     }
     this.toAll(m, "round", { n: m.round, score: m.score });
     m.timer?.clear();
     m.timer = this.clock.setTimeout(() => this.timeUp(m), COUNTDOWN_MS + ROUND_MS);
   }
 
-  // Time ran out: more fighters standing wins, then more health left, else a draw.
+  // Time ran out: more fighters standing wins, then more lives left, then more health left, else a draw.
   private timeUp(m: Match) {
     if (m.phase !== "round") return;
     const alive = [0, 0];
+    const lives = [0, 0];
     const hp = [0, 0];
     for (const x of m.members) {
+      if (!x.left) lives[x.team] += x.lives;
       if (!x.alive) continue;
       alive[x.team]++;
       hp[x.team] += x.hp;
     }
-    this.endRound(m, alive[0] !== alive[1] ? (alive[0] > alive[1] ? 0 : 1) : hp[0] !== hp[1] ? (hp[0] > hp[1] ? 0 : 1) : -1);
+    const by = (v: number[]) => (v[0] > v[1] ? 0 : 1);
+    this.endRound(m, alive[0] !== alive[1] ? by(alive) : lives[0] !== lives[1] ? by(lives) : hp[0] !== hp[1] ? by(hp) : -1);
   }
 
+  // A team is out once nobody on it is standing and nobody has a life left to come back with.
   private checkRound(m: Match) {
     if (m.phase !== "round") return;
-    const alive = [0, 0];
-    for (const x of m.members) if (x.alive) alive[x.team]++;
-    if (!alive[0] || !alive[1]) this.endRound(m, alive[0] ? 0 : alive[1] ? 1 : -1);
+    const left = [0, 0];
+    for (const x of m.members) if (!x.left && (x.alive || x.lives > 0)) left[x.team]++;
+    if (!left[0] || !left[1]) this.endRound(m, left[0] ? 0 : left[1] ? 1 : -1);
   }
 
   private endRound(m: Match, winner: number) {
@@ -488,6 +493,7 @@ export class Matchmaker {
     const me = m.members.find((x) => x.id === id)!;
     me.left = true;
     me.alive = false;
+    me.lives = 0;
     this.toAll(m, "left", { id });
     const staying = [0, 0];
     for (const x of m.members) if (!x.left) staying[x.team]++;
@@ -537,7 +543,7 @@ export class Matchmaker {
   }
 
   // A gameplay event (shot, projectile, wall, ...). `hit` goes to its target only; `die` reports
-  // the sender's own death and may end the round.
+  // the sender's own death and may end the round; `spawn` brings them back if they had a life left.
   event(id: string, raw: unknown) {
     const m = this.matchOf.get(id);
     if (!m || (m.phase !== "round" && m.phase !== "roundEnd")) return;
@@ -562,6 +568,12 @@ export class Matchmaker {
       if (!me.alive) return;
       me.alive = false;
       me.hp = 0;
+      me.lives = Math.max(0, me.lives - 1);
+      me.diedAt = this.now();
+    } else if (e.k === "spawn") {
+      if (me.alive || me.lives <= 0 || m.phase !== "round" || this.now() - me.diedAt < RESPAWN_MIN_MS) return;
+      me.alive = true;
+      me.hp = MAX_HP;
     }
     for (const x of m.members) if (x.id !== id && !x.left) this.send(x.id, "e", out);
     if (e.k === "die") this.checkRound(m);

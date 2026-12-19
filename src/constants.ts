@@ -81,6 +81,12 @@ export const COUNTDOWN_MS = 3_000; // client MATCH.countdown
 export const ROUND_MS = 100_000; // client MATCH.roundTime (after the countdown)
 export const ROUND_END_MS = 3_600; // client MATCH.roundEndDelay
 export const MAX_HP = 120; // client config.js MAX_HP
+// Lives per round (client MATCH.lives): a fighter who dies with a life left reports `spawn` once
+// they are back (client MATCH.respawn s later); a team loses the round once nobody on it is
+// standing and nobody has a life left. A `spawn` sooner than RESPAWN_MIN_MS after the death is
+// dropped (the client waits 4 s; the margin covers latency).
+export const LIVES_PER_ROUND = 2;
+export const RESPAWN_MIN_MS = 3_000;
 // Relay bounds per player: fighter-state snapshots (`s`, an array of numbers) and gameplay events
 // (`e`, one small object) per second, and the largest event accepted (a Sapling's cells are ~3 KB).
 export const STATE_PER_SEC = 40;
@@ -88,5 +94,6 @@ export const STATE_MAX_LEN = 16;
 export const EVENTS_PER_SEC = 60;
 export const EVENT_MAX_BYTES = 8 * 1024;
 // Event kinds the relay passes on (client game.js NET_EVENTS). `hit` goes only to its target; `die`
-// also drives the round (the victim reports its own death).
-export const EVENT_KINDS = ["shot", "hit", "die", "proj", "det", "wall", "dep", "slot"] as const;
+// also drives the round (the victim reports its own death); `spawn` brings the sender back while
+// they have a life left (else it is dropped).
+export const EVENT_KINDS = ["shot", "hit", "die", "spawn", "proj", "det", "wall", "dep", "slot"] as const;

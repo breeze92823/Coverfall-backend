@@ -2,7 +2,7 @@ import assert from "assert";
 import type { ColyseusTestServer } from "@colyseus/testing";
 
 import type appConfig from "../src/app.config.js";
-import { LOBBY_FILL_MS, MAP_PICK_MS, ROUND_END_MS, ROUNDS_TO_WIN } from "../src/constants.js";
+import { LIVES_PER_ROUND, LOBBY_FILL_MS, MAP_PICK_MS, RESPAWN_MIN_MS, ROUND_END_MS, ROUNDS_TO_WIN } from "../src/constants.js";
 import { Matchmaker } from "../src/matchmaking.js";
 import { WorldState } from "../src/rooms/schema/WorldState.js";
 import { sleep } from "./fakePlayers.js";
@@ -55,6 +55,16 @@ describe("matchmaking (real players, no bots)", () => {
     h.mm.queue(a);
     h.mm.queue(b);
     h.advance(LOBBY_FILL_MS);
+  };
+  // A fighter uses up every life this round: die, wait, come back, ... die.
+  const outOfLives = (h: ReturnType<typeof harness>, id: string, by: string) => {
+    for (let i = 0; i < LIVES_PER_ROUND; i++) {
+      if (i) {
+        h.advance(RESPAWN_MIN_MS);
+        h.mm.event(id, { k: "spawn" });
+      }
+      h.mm.event(id, { k: "die", by });
+    }
   };
 
   it("one lobby: fills for a while, then starts the biggest match it can", () => {
@@ -146,13 +156,50 @@ describe("matchmaking (real players, no bots)", () => {
     assert.strictEqual(last("b", "round").n, 1);
 
     for (let r = 0; r < ROUNDS_TO_WIN; r++) {
-      mm.event(orange, { k: "die", by: blue });
+      outOfLives(h, orange, blue);
       assert.strictEqual(last(blue, "roundEnd").winner, 0);
       advance(ROUND_END_MS);
     }
     assert.deepStrictEqual(last(orange, "matchEnd"), { winner: 0, score: [ROUNDS_TO_WIN, 0], forfeit: false, private: false });
     assert.strictEqual(all(blue, "round").length, ROUNDS_TO_WIN);
     assert.ok(!mm.inMatch(blue) && !mm.inMatch(orange));
+  });
+
+  it("a fighter with a life left comes back; the round ends once a team is out of lives", () => {
+    const h = harness();
+    const { mm, advance, last, all } = h;
+    duel(h);
+    mm.vote("a", "yard");
+    mm.vote("b", "yard");
+    mm.event("b", { k: "die", by: "a" });
+    assert.strictEqual(last("a", "roundEnd"), undefined, "b still has a life left");
+    mm.event("b", { k: "spawn" });
+    assert.strictEqual(all("a", "e").filter((e: any) => e.k === "spawn").length, 0, "a spawn sooner than the respawn time is dropped");
+    advance(RESPAWN_MIN_MS);
+    mm.event("b", { k: "spawn" });
+    assert.deepStrictEqual(last("a", "e"), { k: "spawn", id: "b" });
+    mm.event("b", { k: "spawn" });
+    assert.strictEqual(all("a", "e").filter((e: any) => e.k === "spawn").length, 1, "already standing");
+    mm.event("b", { k: "die", by: "a" });
+    const aTeam = last("a", "matchFound").players.find((p: any) => p.id === "a").team;
+    assert.strictEqual(last("a", "roundEnd").winner, aTeam);
+    advance(ROUND_END_MS + RESPAWN_MIN_MS);
+    mm.event("b", { k: "spawn" });
+    assert.strictEqual(all("a", "e").filter((e: any) => e.k === "spawn").length, 1, "lives reset each round, but b is already standing");
+  });
+
+  it("time up: more standing wins, then more lives left", () => {
+    const h = harness();
+    const { mm, advance, last } = h;
+    duel(h);
+    mm.vote("a", "yard");
+    mm.vote("b", "yard");
+    const aTeam = last("a", "matchFound").players.find((p: any) => p.id === "a").team;
+    mm.event("b", { k: "die", by: "a" });
+    advance(RESPAWN_MIN_MS);
+    mm.event("b", { k: "spawn" });
+    advance(200_000);
+    assert.strictEqual(last("a", "roundEnd").winner, aTeam, "both standing, a has more lives left");
   });
 
   it("picks a random map when nobody votes in time", () => {
@@ -351,7 +398,8 @@ describe("matchmaking through the room", () => {
     assert.strictEqual(got["a:e"][0].id, b.sessionId);
     b.send("e", { k: "die", by: a.sessionId });
     await sleep(50);
-    assert.strictEqual(got["a:roundEnd"][0].winner, found.players.find((p: any) => p.id === a.sessionId).team);
+    assert.strictEqual(got["a:e"].at(-1).k, "die");
+    assert.strictEqual(got["a:roundEnd"], undefined, "b has a life left this round");
     await b.leave();
     await sleep(50);
     assert.strictEqual(got["a:matchEnd"][0].forfeit, true);
