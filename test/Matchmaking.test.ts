@@ -149,10 +149,10 @@ describe("matchmaking (real players, no bots)", () => {
     const { players } = last("a", "matchFound");
     const blue = players.find((p: any) => p.team === 0).id;
     const orange = players.find((p: any) => p.team === 1).id;
-    mm.vote("a", "swamp");
+    mm.vote("a", "demolition");
     assert.strictEqual(last("a", "matchStart"), undefined, "waits for every vote");
-    mm.vote("b", "swamp");
-    assert.deepStrictEqual(last("a", "matchStart").map, "swamp");
+    mm.vote("b", "demolition");
+    assert.deepStrictEqual(last("a", "matchStart").map, "demolition");
     assert.strictEqual(last("b", "round").n, 1);
 
     for (let r = 0; r < ROUNDS_TO_WIN; r++) {
@@ -169,8 +169,8 @@ describe("matchmaking (real players, no bots)", () => {
     const h = harness();
     const { mm, advance, last, all } = h;
     duel(h);
-    mm.vote("a", "yard");
-    mm.vote("b", "yard");
+    mm.vote("a", "railyard");
+    mm.vote("b", "railyard");
     mm.event("b", { k: "die", by: "a" });
     assert.strictEqual(last("a", "roundEnd"), undefined, "b still has a life left");
     mm.event("b", { k: "spawn" });
@@ -192,8 +192,8 @@ describe("matchmaking (real players, no bots)", () => {
     const h = harness();
     const { mm, advance, last } = h;
     duel(h);
-    mm.vote("a", "yard");
-    mm.vote("b", "yard");
+    mm.vote("a", "railyard");
+    mm.vote("b", "railyard");
     const aTeam = last("a", "matchFound").players.find((p: any) => p.id === "a").team;
     mm.event("b", { k: "die", by: "a" });
     advance(RESPAWN_MIN_MS);
@@ -213,8 +213,8 @@ describe("matchmaking (real players, no bots)", () => {
     const h = harness();
     const { mm, last, all } = h;
     duel(h);
-    mm.vote("a", "yard");
-    mm.vote("b", "yard");
+    mm.vote("a", "railyard");
+    mm.vote("b", "railyard");
     mm.state("a", [1, 2, 3, 0, 0, 0, 0, 80]);
     assert.deepStrictEqual(last("b", "s"), { id: "a", s: [1, 2, 3, 0, 0, 0, 0, 80] });
     mm.state("a", [1, "x"]);
@@ -238,8 +238,8 @@ describe("matchmaking (real players, no bots)", () => {
     mm.queue("c");
     h.advance(LOBBY_FILL_MS);
     assert.ok(last("c", "matchFound"));
-    mm.vote("b", "yard");
-    mm.vote("c", "yard");
+    mm.vote("b", "railyard");
+    mm.vote("c", "railyard");
     mm.leave("c");
     const end = last("b", "matchEnd");
     assert.strictEqual(end.forfeit, true);
@@ -387,10 +387,10 @@ describe("matchmaking through the room", () => {
     const found = got["a:matchFound"]?.[0];
     assert.ok(found, "both real players are matched");
     assert.deepStrictEqual(found.players.map((p: any) => p.name).sort(), ["Ann", "Bo"]);
-    a.send("vote", { map: "forest" });
+    a.send("vote", { map: "railyard" });
     b.send("vote", { map: "random" });
     await sleep(50);
-    assert.strictEqual(got["b:matchStart"][0].map, "forest");
+    assert.strictEqual(got["b:matchStart"][0].map, "railyard");
     a.send("s", [10, 4, 20, 1, 0, 0, 0, 100]);
     b.send("e", { k: "shot", o: [1, 2, 3] });
     await sleep(50);

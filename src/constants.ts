@@ -71,7 +71,7 @@ export const PARTY_CODE_LEN = 5;
 export const PARTY_CODE_CHARS = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"; // no 0/O, 1/I/L
 export const PARTY_INVITE_MS = 60_000; // an invite expires after this
 // Client MAPS ids; a "random" vote is an abstention.
-export const MAP_IDS = ["forest", "railyard", "crosswalk", "swamp", "farmyard", "yard"] as const;
+export const MAP_IDS = ["railyard", "demolition"] as const;
 // The public lobby (no mode to pick): once any match is possible it fills this long, then starts
 // the biggest one it can (3v3 > 2v2 > 1v1; a full 3v3 starts at once). Client MATCHMAKING.lobbyFill.
 export const LOBBY_FILL_MS = 25_000;
