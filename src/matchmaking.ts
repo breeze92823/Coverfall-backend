@@ -3,7 +3,8 @@ import {
   PARTY_INVITE_MS, PARTY_MAX, ROUND_END_MS, ROUND_MS, ROUNDS_TO_WIN, STATE_MAX_LEN, STATE_PER_SEC, TEAM_SIZES,
 } from "./constants.js";
 
-// Matches between real players only (no bots). Players queue for a team size, alone or as a party
+// Matches between real players only (no bots). Players queue for one or more team sizes (Quick Play =
+// any size), alone or as a party
 // (friends who always end up on the same team); once 2 x teamSize real players wait for the same
 // size they are split into two teams, vote on the map, and fight. A party can also play a private
 // match: its members pick a side and the leader starts it, no queue.
@@ -12,7 +13,11 @@ import {
 // score, round timer, leavers), so every client agrees on who won.
 //
 // Server -> client messages (all private):
-//   queue        { teamSize, count, need }            waiting for real players (0 = left the queue)
+//   queue        { teamSize, count, need, sizes }     waiting for real players (count 0 = left the queue);
+//                                                     teamSize = the searched size closest to filling
+//   queueCounts  { counts: { [size]: n } }            (to everyone in the room) players waiting per size
+//   queueHint    { teamSize, waiting, ready }         players wait in a size this group isn't searching;
+//                                                     ready = joining it starts a match now (teamSize 0 = no hint)
 //   matchFound   { id, teamSize, you, pickMs, private, players: [{ id, name, team, slot, look, pfp }] }
 //   matchStart   { id, map }                           the vote is over
 //   round        { n, score }                          a round starts (countdown first)
@@ -35,10 +40,11 @@ type Member = { id: string; name: string; look: string; pfp: string; team: numbe
 type Phase = "vote" | "round" | "roundEnd" | "over";
 type Match = {
   id: string; teamSize: number; members: Member[]; phase: Phase; score: [number, number]; round: number; map: string; timer: Timer | null;
-  private: boolean; groups: string[][]; // the queue groups it was made of (to re-queue them if the vote falls apart)
+  private: boolean; groups: Group[]; // the queue groups it was made of (to re-queue them if the vote falls apart)
 };
-// One queue entry: a solo player or a whole party (always on one team).
-type Group = { ids: string[] };
+// One queue entry: a solo player or a whole party (always on one team), waiting in the queue of
+// every team size in `sizes` (the same object sits in each). told / hint: the last ticket / hint sent.
+type Group = { ids: string[]; sizes: number[]; told: string; hint: string };
 // side: each member's team (0 / 1) in a private match.
 type Party = { id: string; code: string; leader: string; members: string[]; side: Map<string, number> };
 
@@ -46,6 +52,17 @@ const EVENT_SET = new Set<string>(EVENT_KINDS);
 const MAP_SET = new Set<string>(MAP_IDS);
 // How many queue entries the team packer looks at (oldest first).
 const PACK_WINDOW = 40;
+
+// A queue request: one size, a list of sizes, or 0 / "any" = every size. Valid sizes, ascending.
+function parseSizes(raw: unknown): number[] {
+  const list = raw === 0 || raw === "any" ? [...TEAM_SIZES] : Array.isArray(raw) ? raw : [raw];
+  const ok = new Set<number>();
+  for (const v of list.slice(0, 8)) {
+    const n = Number(v);
+    if (TEAM_SIZES.includes(n as (typeof TEAM_SIZES)[number])) ok.add(n);
+  }
+  return [...ok].sort((a, b) => a - b);
+}
 
 export class Matchmaker {
   private queues = new Map<number, Group[]>(TEAM_SIZES.map((n): [number, Group[]] => [n, []]));
@@ -56,6 +73,7 @@ export class Matchmaker {
   private partyOf = new Map<string, Party>(); // by member
   private invites = new Map<string, Map<string, number>>(); // invitee -> party id -> expiry (clock ms)
   private nextParty = 1;
+  private countsKey = ""; // the last per-size counts broadcast
 
   constructor(
     private send: Send,
@@ -63,51 +81,151 @@ export class Matchmaker {
     private profile: (sessionId: string) => Profile | null,
     private rand: () => number = Math.random,
     private now: () => number = Date.now,
+    // To every player in the room (the per-size queue counts on the mode buttons).
+    private broadcast: (type: string, msg: unknown) => void = () => {},
   ) {}
 
   // --- Queue --------------------------------------------------------------------------------------
-  // A party queues as one group, started by its leader; the party must fit one team.
+  // A player (or their whole party, started by its leader) queues for one or more team sizes at
+  // once: `teamSize` is a size, a list of sizes, or 0 / "any" (Quick Play: every size that fits).
+  // The group waits in each of those queues and the first one that fills wins. The party must fit
+  // one team.
   queue(id: string, teamSize: unknown) {
-    const n = Number(teamSize);
-    if (!TEAM_SIZES.includes(n as (typeof TEAM_SIZES)[number]) || this.matchOf.has(id)) return;
+    if (this.matchOf.has(id)) return;
     const party = this.partyOf.get(id);
+    const size = party ? party.members.length : 1;
+    const asked = parseSizes(teamSize);
+    if (!asked.length) return;
+    const sizes = asked.filter((n) => n >= size);
     let ids = [id];
     if (party) {
       if (party.leader !== id) return this.error(id, "Only the party leader can start matchmaking");
-      if (party.members.length > n) return this.error(id, `Your party has ${party.members.length} players: pick ${party.members.length}v${party.members.length} or bigger, or play a private match`);
+      if (!sizes.length) return this.error(id, `Your party has ${size} players: pick ${size}v${size} or bigger, or play a private match`);
       if (party.members.some((m) => this.matchOf.has(m))) return this.error(id, "A party member is still in a match");
       ids = [...party.members];
     }
+    if (!sizes.length) return;
     for (const m of ids) this.unqueue(m, false);
-    this.queues.get(n)!.push({ ids });
-    this.tellQueue(n);
-    this.tryForm(n);
+    const g: Group = { ids, sizes, told: "", hint: "" };
+    for (const n of sizes) this.queues.get(n)!.push(g);
+    this.formAll();
+  }
+
+  // Adds one more team size to this player's current search (the "also search 2v2" hint button).
+  // Only the leader of a party may.
+  queueAdd(id: string, teamSize: unknown) {
+    const n = Number(teamSize);
+    const g = this.groupOf(id);
+    if (!g || !TEAM_SIZES.includes(n as (typeof TEAM_SIZES)[number]) || g.sizes.includes(n) || n < g.ids.length) return;
+    const party = this.partyOf.get(id);
+    if (party && party.leader !== id) return this.error(id, "Only the party leader can change the mode");
+    g.sizes = [...g.sizes, n].sort((a, b) => a - b);
+    this.queues.get(n)!.push(g);
+    this.formAll();
   }
 
   // Takes this player's whole group (their party) out of the queue.
   unqueue(id: string, tell = true) {
-    for (const [n, q] of this.queues) {
-      const i = q.findIndex((g) => g.ids.includes(id));
-      if (i < 0) continue;
-      const [g] = q.splice(i, 1);
-      if (tell) for (const m of g.ids) this.send(m, "queue", { teamSize: n, count: 0, need: n * 2 });
-      this.tellQueue(n);
-    }
+    const g = this.groupOf(id);
+    if (!g) return;
+    this.dropGroup(g);
+    if (tell) for (const m of g.ids) this.send(m, "queue", { teamSize: g.sizes[0], count: 0, need: g.sizes[0] * 2, sizes: [] });
+    this.refresh();
   }
 
+  // The smallest team size this player is waiting for (0 = not queued).
   queued(id: string): number {
-    for (const [n, q] of this.queues) if (q.some((g) => g.ids.includes(id))) return n;
-    return 0;
+    return this.groupOf(id)?.sizes[0] ?? 0;
   }
 
   inMatch(id: string): boolean {
     return this.matchOf.has(id);
   }
 
-  private tellQueue(n: number) {
-    const q = this.queues.get(n)!;
-    const count = q.reduce((s, g) => s + g.ids.length, 0);
-    for (const g of q) for (const id of g.ids) this.send(id, "queue", { teamSize: n, count, need: n * 2 });
+  // Players waiting per team size (a Quick Play player counts in every size they wait for).
+  counts(): Record<number, number> {
+    const out: Record<number, number> = {};
+    for (const [n, q] of this.queues) out[n] = q.reduce((s, g) => s + g.ids.length, 0);
+    return out;
+  }
+
+  // Sends the per-size counts to one player (a player who just joined the room).
+  tellCountsTo(id: string) {
+    this.send(id, "queueCounts", { counts: this.counts() });
+  }
+
+  private groupOf(id: string): Group | undefined {
+    for (const q of this.queues.values()) {
+      const g = q.find((x) => x.ids.includes(id));
+      if (g) return g;
+    }
+    return undefined;
+  }
+
+  private groups(): Group[] {
+    const set = new Set<Group>();
+    for (const q of this.queues.values()) for (const g of q) set.add(g);
+    return [...set];
+  }
+
+  private dropGroup(g: Group) {
+    for (const n of g.sizes) {
+      const q = this.queues.get(n)!;
+      const i = q.indexOf(g);
+      if (i >= 0) q.splice(i, 1);
+    }
+  }
+
+  // After any queue change: each group's ticket, everyone's per-size counts, and the hints.
+  private refresh() {
+    const groups = this.groups();
+    for (const g of groups) this.tellGroup(g);
+    const counts = this.counts();
+    const key = JSON.stringify(counts);
+    if (key !== this.countsKey) {
+      this.countsKey = key;
+      this.broadcast("queueCounts", { counts });
+    }
+    for (const g of groups) this.hint(g);
+  }
+
+  // The group's ticket shows the size closest to filling (ties: the smaller one).
+  private tellGroup(g: Group) {
+    let best = g.sizes[0];
+    let bestLeft = Infinity;
+    for (const n of g.sizes) {
+      const count = this.queues.get(n)!.reduce((s, x) => s + x.ids.length, 0);
+      if (n * 2 - count < bestLeft) {
+        best = n;
+        bestLeft = n * 2 - count;
+      }
+    }
+    const count = this.queues.get(best)!.reduce((s, x) => s + x.ids.length, 0);
+    const msg = { teamSize: best, count, need: best * 2, sizes: [...g.sizes] };
+    const key = JSON.stringify(msg);
+    if (key === g.told) return;
+    g.told = key;
+    for (const id of g.ids) this.send(id, "queue", msg);
+  }
+
+  // Low player count: players can wait in different modes and never meet. Point each group at a
+  // size it is not searching where other players already wait: `ready` = joining it starts a match
+  // right now. { teamSize: 0 } clears the hint.
+  private hint(g: Group) {
+    let best: { teamSize: number; waiting: number; ready: boolean } | null = null;
+    for (const n of TEAM_SIZES) {
+      if (g.sizes.includes(n) || n < g.ids.length) continue;
+      const q = this.queues.get(n)!;
+      const waiting = q.reduce((s, x) => s + x.ids.length, 0);
+      if (!waiting) continue;
+      const ready = !!this.pack([...q, g], n);
+      if (!best || (ready && !best.ready) || (ready === best.ready && waiting > best.waiting)) best = { teamSize: n, waiting, ready };
+    }
+    const msg = best ?? { teamSize: 0, waiting: 0, ready: false };
+    const key = JSON.stringify(msg);
+    if (key === g.hint) return;
+    g.hint = key;
+    for (const id of g.ids) this.send(id, "queueHint", msg);
   }
 
   // Packs whole groups (oldest first) into two teams of exactly n; a group never splits.
@@ -139,32 +257,41 @@ export class Matchmaker {
     return go(0, 0, 0) ? [a, b] : null;
   }
 
-  private tryForm(n: number) {
-    const q = this.queues.get(n)!;
-    for (;;) {
-      const picked = this.pack(q, n);
-      if (!picked) break;
-      // Shuffle the solo players between the two sides so queue order doesn't fix the teams;
-      // parties stay whole. Then a coin flip for which side is blue.
-      let [ta, tb] = picked.map((idx) => idx.map((i) => q[i]));
-      const solos = [...ta, ...tb].filter((g) => g.ids.length === 1);
-      for (let i = solos.length - 1; i > 0; i--) {
-        const j = Math.floor(this.rand() * (i + 1));
-        [solos[i], solos[j]] = [solos[j], solos[i]];
-      }
-      let si = 0;
-      ta = ta.map((g) => (g.ids.length === 1 ? solos[si++] : g));
-      tb = tb.map((g) => (g.ids.length === 1 ? solos[si++] : g));
-      if (this.rand() < 0.5) [ta, tb] = [tb, ta];
-      const used = new Set([...ta, ...tb]);
-      for (let i = q.length - 1; i >= 0; i--) if (used.has(q[i])) q.splice(i, 1);
-      this.form(n, [ta.flatMap((g) => g.ids), tb.flatMap((g) => g.ids)], false, [...used].map((g) => g.ids));
+  // Starts every match that can start (bigger modes first), then tells everyone what changed.
+  private formAll() {
+    for (let again = true; again; ) {
+      again = false;
+      for (const n of [...TEAM_SIZES].reverse()) if (this.tryForm(n)) again = true;
     }
-    this.tellQueue(n);
+    this.refresh();
+  }
+
+  // One match of size n, if the queue can fill it.
+  private tryForm(n: number): boolean {
+    const q = this.queues.get(n)!;
+    const picked = this.pack(q, n);
+    if (!picked) return false;
+    // Shuffle the solo players between the two sides so queue order doesn't fix the teams;
+    // parties stay whole. Then a coin flip for which side is blue.
+    let [ta, tb] = picked.map((idx) => idx.map((i) => q[i]));
+    const solos = [...ta, ...tb].filter((g) => g.ids.length === 1);
+    for (let i = solos.length - 1; i > 0; i--) {
+      const j = Math.floor(this.rand() * (i + 1));
+      [solos[i], solos[j]] = [solos[j], solos[i]];
+    }
+    let si = 0;
+    ta = ta.map((g) => (g.ids.length === 1 ? solos[si++] : g));
+    tb = tb.map((g) => (g.ids.length === 1 ? solos[si++] : g));
+    if (this.rand() < 0.5) [ta, tb] = [tb, ta];
+    const used = [...ta, ...tb];
+    for (const g of used) this.dropGroup(g); // out of every queue it waited in
+    this.form(n, [ta.flatMap((g) => g.ids), tb.flatMap((g) => g.ids)], false, used);
+    return true;
   }
 
   // teams: the member ids of team 0 and team 1.
-  private form(teamSize: number, teams: [string[], string[]], priv: boolean, groups: string[][]) {
+  private form(teamSize: number, teams: [string[], string[]], priv: boolean, groups: Group[]) {
+
     const members: Member[] = teams.flatMap((ids, team) =>
       ids.map((id, slot) => {
         const p = this.profile(id);
@@ -440,9 +567,12 @@ export class Matchmaker {
         this.send(x, "matchCancelled", { private: m.private });
       }
       if (m.private) return;
-      const back = m.groups.map((ids) => ({ ids: ids.filter((x) => rest.includes(x)) })).filter((g) => g.ids.length);
-      this.queues.get(m.teamSize)!.unshift(...back);
-      this.tryForm(m.teamSize);
+      // Each group goes back to the front of every queue it was waiting in.
+      const back = m.groups
+        .map((g): Group => ({ ids: g.ids.filter((x) => rest.includes(x)), sizes: [...g.sizes], told: "", hint: "" }))
+        .filter((g) => g.ids.length);
+      for (const g of [...back].reverse()) for (const n of g.sizes) this.queues.get(n)!.unshift(g);
+      this.formAll();
       return;
     }
     if (m.phase === "over") return;

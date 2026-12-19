@@ -50,12 +50,17 @@ export class WorldRoom extends Room<{ state: WorldState }> {
       const p = this.state.players.get(sid);
       return p ? { name: p.username || "Player", look: p.look, pfp: p.pfp } : null;
     },
+    Math.random,
+    Date.now,
+    (type, msg) => this.broadcast(type, msg),
   );
 
   messages = {
-    // Matchmaking (matchmaking.ts): `queue` { teamSize } waits for real players, `unqueue` stops,
+    // Matchmaking (matchmaking.ts): `queue` { teamSize: n | n[] | 0 = any } waits for real players,
+    // `queueAdd` { teamSize } also searches one more size, `unqueue` stops,
     // `vote` { map } in the Select Map vote, `leaveMatch` quits the current match.
     queue: (client: Client, msg: { teamSize?: unknown }) => this.mm.queue(client.sessionId, msg?.teamSize),
+    queueAdd: (client: Client, msg: { teamSize?: unknown }) => this.mm.queueAdd(client.sessionId, msg?.teamSize),
     unqueue: (client: Client) => this.mm.unqueue(client.sessionId),
     vote: (client: Client, msg: { map?: unknown }) => this.mm.vote(client.sessionId, msg?.map),
     leaveMatch: (client: Client) => this.mm.leave(client.sessionId),
@@ -158,6 +163,7 @@ export class WorldRoom extends Room<{ state: WorldState }> {
     p.look = sanitizeLook(options?.look);
     this.state.players.set(client.sessionId, p);
     this.setUserId(client, p, typeof options?.userId === "string" ? options.userId : "");
+    this.mm.tellCountsTo(client.sessionId); // the mode buttons show who is waiting where
   }
 
   // A deliberate `room.leave()` closes with CONSENTED -- drop the player at once. Anything

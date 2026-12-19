@@ -27,7 +27,11 @@ function harness() {
     },
     (id) => ({ name: `name-${id}`, look: "" }),
     () => 0.5,
+    () => now,
+    (type, msg) => broadcasts.push({ type, msg }),
   );
+  const broadcasts: { type: string; msg: any }[] = [];
+  const bcast = (type: string) => broadcasts.filter((m) => m.type === type).map((m) => m.msg);
   const advance = (ms: number) => {
     const end = now + ms;
     for (;;) {
@@ -42,7 +46,7 @@ function harness() {
   };
   const last = (id: string, type: string) => [...(inbox.get(id) ?? [])].reverse().find((m) => m.type === type)?.msg;
   const all = (id: string, type: string) => (inbox.get(id) ?? []).filter((m) => m.type === type).map((m) => m.msg);
-  return { mm, inbox, advance, last, all };
+  return { mm, inbox, advance, last, all, bcast };
 }
 
 describe("matchmaking (real players, no bots)", () => {
@@ -51,7 +55,7 @@ describe("matchmaking (real players, no bots)", () => {
     mm.queue("a", 2);
     mm.queue("b", 2);
     mm.queue("c", 2);
-    assert.deepStrictEqual(last("a", "queue"), { teamSize: 2, count: 3, need: 4 });
+    assert.deepStrictEqual(last("a", "queue"), { teamSize: 2, count: 3, need: 4, sizes: [2] });
     assert.strictEqual(last("a", "matchFound"), undefined, "3 of 4: still waiting, nobody is filled in");
     mm.queue("x", 1); // another size does not count
     assert.strictEqual(last("x", "matchFound"), undefined);
@@ -133,6 +137,87 @@ describe("matchmaking (real players, no bots)", () => {
   });
 });
 
+describe("few players online: Quick Play, several modes, counts and hints", () => {
+  it("Quick Play (any size) matches the first players who can play together", () => {
+    const { mm, last } = harness();
+    mm.queue("a", 0);
+    assert.deepStrictEqual(last("a", "queue").sizes, [1, 2, 3]);
+    mm.queue("b", 2); // only 2v2: a joins b's 2v2 queue, no match yet
+    assert.strictEqual(last("a", "matchFound"), undefined);
+    mm.queue("c", "any");
+    const found = last("c", "matchFound");
+    assert.ok(found, "two Quick Play players start a 1v1");
+    assert.strictEqual(found.teamSize, 1);
+    assert.deepStrictEqual(found.players.map((p: any) => p.id).sort(), ["a", "c"]);
+    assert.ok(!mm.inMatch("b") && mm.queued("b") === 2, "the 2v2-only player keeps waiting");
+    assert.strictEqual(mm.queued("a"), 0, "out of every queue it waited in");
+  });
+
+  it("several modes at once: the first one that fills wins, bigger modes first", () => {
+    const { mm, last } = harness();
+    mm.queue("a", [1, 2]);
+    mm.queue("b", [2, 1]);
+    // a and b could already play 1v1: they do, they do not sit waiting for a 2v2.
+    assert.strictEqual(last("a", "matchFound").teamSize, 1);
+    mm.queue("c", [1, 2]);
+    mm.queue("d", 2);
+    mm.queue("e", 2);
+    mm.queue("f", [2, 3]);
+    // c, d, e, f: the 2v2 fills before any 1v1 pair is taken out of it.
+    assert.strictEqual(last("c", "matchFound").teamSize, 2);
+    assert.ok(["d", "e", "f"].every((x) => last(x, "matchFound")?.teamSize === 2));
+  });
+
+  it("tells everyone how many players wait in each mode", () => {
+    const h = harness();
+    h.mm.queue("a", 2);
+    assert.deepStrictEqual(h.bcast("queueCounts").at(-1), { counts: { 1: 0, 2: 1, 3: 0 } });
+    h.mm.queue("b", "any");
+    assert.deepStrictEqual(h.bcast("queueCounts").at(-1), { counts: { 1: 1, 2: 2, 3: 1 } });
+    h.mm.unqueue("a");
+    assert.deepStrictEqual(h.bcast("queueCounts").at(-1), { counts: { 1: 1, 2: 1, 3: 1 } });
+    h.mm.tellCountsTo("z");
+    assert.deepStrictEqual(h.last("z", "queueCounts"), { counts: { 1: 1, 2: 1, 3: 1 } });
+  });
+
+  it("hints at the mode where others wait, and joining it from the hint starts the match", () => {
+    const { mm, last } = harness();
+    mm.queue("a", 1);
+    mm.queue("b", 2);
+    // b alone in 2v2, a alone in 1v1: they would never meet.
+    assert.deepStrictEqual(last("a", "queueHint"), { teamSize: 2, waiting: 1, ready: false });
+    assert.deepStrictEqual(last("b", "queueHint"), { teamSize: 1, waiting: 1, ready: true }, "joining 1v1 starts a match now");
+    mm.queueAdd("b", 1);
+    const found = last("a", "matchFound");
+    assert.ok(found && found.teamSize === 1);
+    assert.deepStrictEqual(found.players.map((p: any) => p.id).sort(), ["a", "b"]);
+  });
+
+  it("clears the hint when nobody waits elsewhere; a party only gets modes that fit it", () => {
+    const h = harness();
+    h.mm.invite("a", "b");
+    h.mm.accept("b", h.last("b", "partyInvite").party);
+    h.mm.queue("x", 1);
+    h.mm.queue("a", 2);
+    assert.deepStrictEqual(h.last("a", "queueHint"), { teamSize: 0, waiting: 0, ready: false }, "a duo can't play 1v1");
+    h.mm.queueAdd("a", 1);
+    assert.deepStrictEqual(h.last("a", "queue").sizes, [2], "a party of 2 can't add 1v1");
+    h.mm.queue("y", 3);
+    assert.deepStrictEqual(h.last("b", "queueHint"), { teamSize: 3, waiting: 1, ready: false }, "the whole party sees it");
+    h.mm.unqueue("y");
+    assert.deepStrictEqual(h.last("a", "queueHint").teamSize, 0);
+  });
+
+  it("a vote that falls apart puts the rest back in every mode they searched", () => {
+    const { mm, last } = harness();
+    mm.queue("a", [1, 2]);
+    mm.queue("b", 1);
+    mm.leave("b");
+    assert.ok(last("a", "matchCancelled"));
+    assert.deepStrictEqual(last("a", "queue").sizes, [1, 2]);
+  });
+});
+
 describe("parties and private matches", () => {
   // A party led by `lead` with the given members (each invited, then accepting).
   function party(h: ReturnType<typeof harness>, lead: string, ...others: string[]) {
@@ -164,7 +249,7 @@ describe("parties and private matches", () => {
       h.mm.queue("b", 2);
       assert.ok(h.last("b", "partyError"), "only the leader queues");
       h.mm.queue("a", 2);
-      assert.deepStrictEqual(h.last("b", "queue"), { teamSize: 2, count: 2, need: 4 });
+      assert.deepStrictEqual(h.last("b", "queue"), { teamSize: 2, count: 2, need: 4, sizes: [2] });
       h.mm.queue("x", 2);
       h.mm.queue("y", 2);
       const found = h.last("a", "matchFound");
@@ -264,7 +349,7 @@ describe("matchmaking through the room", () => {
     }
     a.send("queue", { teamSize: 1 });
     await sleep(50);
-    assert.deepStrictEqual(got["a:queue"].at(-1), { teamSize: 1, count: 1, need: 2 });
+    assert.deepStrictEqual(got["a:queue"].at(-1), { teamSize: 1, count: 1, need: 2, sizes: [1] });
     b.send("queue", { teamSize: 1 });
     await sleep(50);
     const found = got["a:matchFound"]?.[0];
